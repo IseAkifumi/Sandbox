@@ -1,0 +1,1105 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>スーパーレーシングカート</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: #1a1a2e; font-family: 'Arial', sans-serif; overflow: hidden; display: flex; justify-content: center; align-items: center; height: 100vh; }
+canvas { display: block; border: 2px solid #333; }
+#ui-overlay {
+  position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+  display: flex; justify-content: center; align-items: center;
+  pointer-events: none;
+}
+#ui-overlay > div { pointer-events: auto; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+// ============================================================
+// スーパーレーシングカート - Mario Kart Style Racing Game
+// ============================================================
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+canvas.width = 900;
+canvas.height = 650;
+
+// --- Game State ---
+const STATE = { TITLE: 0, SELECT: 1, RACING: 2, RESULT: 3 };
+let gameState = STATE.TITLE;
+let selectedCharacter = -1;
+let raceTimer = 0;
+let countdown = 3;
+let countdownTimer = 0;
+let raceStarted = false;
+let lapTimes = [];
+let raceFinished = false;
+let finishTime = 0;
+
+// --- Characters & Machines ---
+const characters = [
+  {
+    name: 'カイト',
+    color: '#e74c3c',
+    machineColor: '#c0392b',
+    desc: 'バランス型マシン「フレイムスター」',
+    machine: 'フレイムスター',
+    // Stats: 0-100
+    handling: 75,
+    acceleration: 70,
+    topSpeed: 65,
+    braking: 80,
+    // Visual
+    bodyColor: '#e74c3c',
+    accentColor: '#f39c12',
+  },
+  {
+    name: 'リナ',
+    color: '#3498db',
+    machineColor: '#2980b9',
+    desc: 'スピード型マシン「アクアバレット」',
+    machine: 'アクアバレット',
+    handling: 55,
+    acceleration: 60,
+    topSpeed: 90,
+    braking: 60,
+    bodyColor: '#3498db',
+    accentColor: '#1abc9c',
+  }
+];
+
+// --- Track Definition (oval-style circuit with curves) ---
+// Track is defined as a series of waypoints forming a closed loop
+const trackCenter = [];
+const trackWidth = 70;
+
+function buildTrack() {
+  trackCenter.length = 0;
+  const cx = canvas.width / 2;
+  const cy = canvas.height / 2;
+  const rx = 340;
+  const ry = 220;
+  const points = 120;
+  for (let i = 0; i < points; i++) {
+    const angle = (i / points) * Math.PI * 2;
+    // Add some variation to make it interesting
+    const wobble = Math.sin(angle * 3) * 30 + Math.cos(angle * 5) * 15;
+    const x = cx + (rx + wobble) * Math.cos(angle);
+    const y = cy + (ry + wobble * 0.7) * Math.sin(angle);
+    trackCenter.push({ x, y });
+  }
+}
+
+// --- Player (Kart) ---
+let player = null;
+let cpuPlayer = null;
+
+function createPlayer(charIndex, isCPU = false) {
+  const c = characters[charIndex];
+  const startIdx = isCPU ? 5 : 0;
+  const startPos = trackCenter[startIdx];
+  const nextPos = trackCenter[(startIdx + 1) % trackCenter.length];
+  const angle = Math.atan2(nextPos.y - startPos.y, nextPos.x - startPos.x);
+
+  return {
+    x: startPos.x,
+    y: startPos.y,
+    angle: angle,
+    speed: 0,
+    charIndex: charIndex,
+    isCPU: isCPU,
+    lap: 0,
+    checkpoint: startIdx,
+    checkpointsPassed: 0,
+    totalCheckpoints: 0,
+    maxSpeed: 2.5 + (c.topSpeed / 100) * 3.5,
+    accel: 0.02 + (c.acceleration / 100) * 0.06,
+    turnRate: 0.02 + (c.handling / 100) * 0.04,
+    brakeForce: 0.04 + (c.braking / 100) * 0.06,
+    friction: 0.985,
+    offTrackFriction: 0.95,
+    driftAngle: 0,
+    onTrack: true,
+    finished: false,
+    finishTime: 0,
+    lapStartTime: 0,
+    lapTimes: [],
+    particles: [],
+  };
+}
+
+// --- Input ---
+const keys = {};
+document.addEventListener('keydown', e => { keys[e.key] = true; e.preventDefault(); });
+document.addEventListener('keyup', e => { keys[e.key] = false; });
+
+// --- Mouse for menus ---
+let mouseX = 0, mouseY = 0, mouseClicked = false;
+canvas.addEventListener('mousemove', e => {
+  const rect = canvas.getBoundingClientRect();
+  mouseX = e.clientX - rect.left;
+  mouseY = e.clientY - rect.top;
+});
+canvas.addEventListener('click', e => {
+  const rect = canvas.getBoundingClientRect();
+  mouseX = e.clientX - rect.left;
+  mouseY = e.clientY - rect.top;
+  mouseClicked = true;
+});
+
+// --- Utility ---
+function distToSegment(px, py, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  let t = ((px - ax) * dx + (py - ay) * dy) / lenSq;
+  t = Math.max(0, Math.min(1, t));
+  const cx = ax + t * dx, cy = ay + t * dy;
+  return Math.sqrt((px - cx) * (px - cx) + (py - cy) * (py - cy));
+}
+
+function isOnTrack(x, y) {
+  let minDist = Infinity;
+  for (let i = 0; i < trackCenter.length; i++) {
+    const a = trackCenter[i];
+    const b = trackCenter[(i + 1) % trackCenter.length];
+    const d = distToSegment(x, y, a.x, a.y, b.x, b.y);
+    if (d < minDist) minDist = d;
+  }
+  return { onTrack: minDist < trackWidth, dist: minDist };
+}
+
+function findNearestCheckpoint(x, y) {
+  let minDist = Infinity;
+  let idx = 0;
+  for (let i = 0; i < trackCenter.length; i++) {
+    const p = trackCenter[i];
+    const d = (x - p.x) ** 2 + (y - p.y) ** 2;
+    if (d < minDist) { minDist = d; idx = i; }
+  }
+  return idx;
+}
+
+function pointInRect(px, py, rx, ry, rw, rh) {
+  return px >= rx && px <= rx + rw && py >= ry && py <= ry + rh;
+}
+
+// --- Particles ---
+function addParticle(p, color, life) {
+  p.particles.push({
+    x: p.x - Math.cos(p.angle) * 12 + (Math.random() - 0.5) * 8,
+    y: p.y - Math.sin(p.angle) * 12 + (Math.random() - 0.5) * 8,
+    vx: (Math.random() - 0.5) * 1.5,
+    vy: (Math.random() - 0.5) * 1.5,
+    life: life || 20,
+    maxLife: life || 20,
+    color: color,
+    size: 3 + Math.random() * 3,
+  });
+}
+
+function updateParticles(p) {
+  for (let i = p.particles.length - 1; i >= 0; i--) {
+    const pt = p.particles[i];
+    pt.x += pt.vx;
+    pt.y += pt.vy;
+    pt.life--;
+    if (pt.life <= 0) p.particles.splice(i, 1);
+  }
+}
+
+function drawParticles(p, camX, camY) {
+  for (const pt of p.particles) {
+    const alpha = pt.life / pt.maxLife;
+    ctx.globalAlpha = alpha * 0.7;
+    ctx.fillStyle = pt.color;
+    ctx.beginPath();
+    ctx.arc(pt.x - camX, pt.y - camY, pt.size * alpha, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+// --- Update Player ---
+function updatePlayer(p, dt) {
+  if (p.finished) {
+    p.speed *= 0.98;
+    p.x += Math.cos(p.angle) * p.speed;
+    p.y += Math.sin(p.angle) * p.speed;
+    updateParticles(p);
+    return;
+  }
+
+  const c = characters[p.charIndex];
+  let accelInput = 0, turnInput = 0, braking = false;
+
+  if (p.isCPU) {
+    // CPU AI: follow track waypoints
+    const targetIdx = (p.checkpoint + 8) % trackCenter.length;
+    const target = trackCenter[targetIdx];
+    const dx = target.x - p.x;
+    const dy = target.y - p.y;
+    let targetAngle = Math.atan2(dy, dx);
+    let angleDiff = targetAngle - p.angle;
+    while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
+    while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
+
+    turnInput = Math.max(-1, Math.min(1, angleDiff * 3));
+    accelInput = 1;
+
+    // Slow down on tight turns
+    if (Math.abs(angleDiff) > 0.5) {
+      accelInput = 0.6;
+    }
+    if (Math.abs(angleDiff) > 1.0) {
+      braking = true;
+      accelInput = 0.3;
+    }
+  } else {
+    if (keys['ArrowUp'] || keys['w']) accelInput = 1;
+    if (keys['ArrowDown'] || keys['s']) braking = true;
+    if (keys['ArrowLeft'] || keys['a']) turnInput = -1;
+    if (keys['ArrowRight'] || keys['d']) turnInput = 1;
+  }
+
+  if (!raceStarted) {
+    accelInput = 0;
+    braking = false;
+    turnInput = 0;
+  }
+
+  // Acceleration
+  if (accelInput > 0) {
+    p.speed += p.accel * accelInput;
+    if (Math.abs(p.speed) > 0.5) {
+      addParticle(p, p.onTrack ? '#aaa' : '#8B4513', 15);
+    }
+  }
+
+  // Braking
+  if (braking) {
+    if (p.speed > 0) {
+      p.speed -= p.brakeForce;
+      if (p.speed < 0) p.speed = 0;
+    } else {
+      p.speed -= p.accel * 0.5; // Reverse
+    }
+  }
+
+  // Turning (speed-dependent)
+  const speedFactor = Math.min(1, Math.abs(p.speed) / 2);
+  p.angle += turnInput * p.turnRate * speedFactor;
+
+  // Friction
+  const trackCheck = isOnTrack(p.x, p.y);
+  p.onTrack = trackCheck.onTrack;
+
+  if (p.onTrack) {
+    p.speed *= p.friction;
+  } else {
+    p.speed *= p.offTrackFriction;
+    if (Math.abs(p.speed) > 0.3) {
+      addParticle(p, '#8B4513', 10);
+    }
+  }
+
+  // Speed cap
+  if (p.speed > p.maxSpeed) p.speed = p.maxSpeed;
+  if (p.speed < -p.maxSpeed * 0.3) p.speed = -p.maxSpeed * 0.3;
+
+  // Move
+  p.x += Math.cos(p.angle) * p.speed;
+  p.y += Math.sin(p.angle) * p.speed;
+
+  // Track boundary push-back
+  if (!p.onTrack && trackCheck.dist > trackWidth + 30) {
+    const nearest = findNearestCheckpoint(p.x, p.y);
+    const target = trackCenter[nearest];
+    const dx = target.x - p.x;
+    const dy = target.y - p.y;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    p.x += (dx / dist) * 1.5;
+    p.y += (dy / dist) * 1.5;
+    p.speed *= 0.9;
+  }
+
+  // Checkpoint tracking
+  const cp = findNearestCheckpoint(p.x, p.y);
+  const totalCPs = trackCenter.length;
+  const cpDiff = (cp - p.checkpoint + totalCPs) % totalCPs;
+
+  if (cpDiff > 0 && cpDiff < totalCPs / 2) {
+    // Moving forward
+    p.totalCheckpoints += cpDiff;
+    p.checkpoint = cp;
+
+    // Lap completion check
+    if (p.totalCheckpoints >= totalCPs * (p.lap + 1)) {
+      p.lap++;
+      if (p.lap > 0) {
+        const lapTime = raceTimer - p.lapStartTime;
+        p.lapTimes.push(lapTime);
+      }
+      p.lapStartTime = raceTimer;
+
+      if (p.lap >= 3) {
+        p.finished = true;
+        p.finishTime = raceTimer;
+      }
+    }
+  }
+
+  updateParticles(p);
+}
+
+// --- Draw Kart ---
+function drawKart(p, camX, camY) {
+  const c = characters[p.charIndex];
+  const sx = p.x - camX;
+  const sy = p.y - camY;
+
+  // Skip if off screen
+  if (sx < -50 || sx > canvas.width + 50 || sy < -50 || sy > canvas.height + 50) return;
+
+  ctx.save();
+  ctx.translate(sx, sy);
+  ctx.rotate(p.angle);
+
+  // Kart body
+  ctx.fillStyle = c.bodyColor;
+  ctx.beginPath();
+  ctx.moveTo(18, 0);
+  ctx.lineTo(-12, -10);
+  ctx.lineTo(-14, -8);
+  ctx.lineTo(-14, 8);
+  ctx.lineTo(-12, 10);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = '#000';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // Accent stripe
+  ctx.fillStyle = c.accentColor;
+  ctx.fillRect(-8, -4, 20, 8);
+
+  // Wheels
+  ctx.fillStyle = '#222';
+  ctx.fillRect(-12, -12, 6, 4);
+  ctx.fillRect(-12, 8, 6, 4);
+  ctx.fillRect(8, -12, 6, 4);
+  ctx.fillRect(8, 8, 6, 4);
+
+  // Driver head
+  ctx.fillStyle = c.color;
+  ctx.beginPath();
+  ctx.arc(-2, 0, 5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#000';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // Eyes (white dots)
+  ctx.fillStyle = '#fff';
+  ctx.beginPath();
+  ctx.arc(0, -1.5, 1.5, 0, Math.PI * 2);
+  ctx.arc(0, 1.5, 1.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+
+  // Name tag
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  ctx.font = 'bold 10px Arial';
+  ctx.textAlign = 'center';
+  ctx.fillText(c.name, sx, sy - 20);
+  ctx.fillStyle = '#fff';
+  ctx.fillText(c.name, sx + 0.5, sy - 20.5);
+}
+
+// --- Draw Track ---
+function drawTrack(camX, camY) {
+  // Grass background
+  ctx.fillStyle = '#2d7d32';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // Grass pattern
+  for (let gx = -100; gx < canvas.width + 100; gx += 20) {
+    for (let gy = -100; gy < canvas.height + 100; gy += 20) {
+      if ((gx + gy) % 40 === 0) {
+        ctx.fillStyle = '#388e3c';
+        ctx.fillRect(gx - (camX % 20), gy - (camY % 20), 10, 10);
+      }
+    }
+  }
+
+  // Track road
+  ctx.strokeStyle = '#555';
+  ctx.lineWidth = trackWidth * 2;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  for (let i = 0; i <= trackCenter.length; i++) {
+    const p = trackCenter[i % trackCenter.length];
+    const sx = p.x - camX;
+    const sy = p.y - camY;
+    if (i === 0) ctx.moveTo(sx, sy);
+    else ctx.lineTo(sx, sy);
+  }
+  ctx.closePath();
+  ctx.stroke();
+
+  // Track border (outer white line)
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = trackWidth * 2 + 4;
+  ctx.beginPath();
+  for (let i = 0; i <= trackCenter.length; i++) {
+    const p = trackCenter[i % trackCenter.length];
+    ctx.lineTo(p.x - camX, p.y - camY);
+  }
+  ctx.closePath();
+  ctx.stroke();
+
+  // Road surface (re-draw on top of border)
+  ctx.strokeStyle = '#666';
+  ctx.lineWidth = trackWidth * 2 - 2;
+  ctx.beginPath();
+  for (let i = 0; i <= trackCenter.length; i++) {
+    const p = trackCenter[i % trackCenter.length];
+    ctx.lineTo(p.x - camX, p.y - camY);
+  }
+  ctx.closePath();
+  ctx.stroke();
+
+  // Center dashes
+  ctx.strokeStyle = '#888';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([10, 15]);
+  ctx.beginPath();
+  for (let i = 0; i <= trackCenter.length; i++) {
+    const p = trackCenter[i % trackCenter.length];
+    ctx.lineTo(p.x - camX, p.y - camY);
+  }
+  ctx.closePath();
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Start/Finish line
+  const s1 = trackCenter[0];
+  const s2 = trackCenter[1];
+  const sAngle = Math.atan2(s2.y - s1.y, s2.x - s1.x) + Math.PI / 2;
+  const sx = s1.x - camX;
+  const sy = s1.y - camY;
+
+  ctx.save();
+  ctx.translate(sx, sy);
+  ctx.rotate(sAngle);
+
+  // Checkered pattern
+  const sqSize = 8;
+  const cols = 2;
+  const rows = Math.ceil(trackWidth * 2 / sqSize);
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      ctx.fillStyle = (r + c) % 2 === 0 ? '#fff' : '#000';
+      ctx.fillRect(
+        c * sqSize - cols * sqSize / 2,
+        r * sqSize - rows * sqSize / 2,
+        sqSize, sqSize
+      );
+    }
+  }
+  ctx.restore();
+}
+
+// --- Draw HUD ---
+function drawHUD() {
+  // Speed gauge
+  const speedPercent = player ? Math.abs(player.speed) / player.maxSpeed : 0;
+
+  // Background panel
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+  ctx.beginPath();
+  ctx.roundRect(10, canvas.height - 80, 200, 70, 8);
+  ctx.fill();
+
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 14px Arial';
+  ctx.textAlign = 'left';
+  ctx.fillText('SPEED', 20, canvas.height - 58);
+
+  // Speed bar
+  ctx.fillStyle = '#333';
+  ctx.fillRect(20, canvas.height - 50, 170, 14);
+  const barColor = speedPercent > 0.8 ? '#e74c3c' : speedPercent > 0.5 ? '#f1c40f' : '#2ecc71';
+  ctx.fillStyle = barColor;
+  ctx.fillRect(20, canvas.height - 50, 170 * speedPercent, 14);
+
+  // Speed text
+  const kmh = Math.round(speedPercent * 300);
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 16px Arial';
+  ctx.fillText(`${kmh} km/h`, 20, canvas.height - 18);
+
+  // Lap counter
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+  ctx.beginPath();
+  ctx.roundRect(canvas.width - 160, 10, 150, 45, 8);
+  ctx.fill();
+
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 18px Arial';
+  ctx.textAlign = 'right';
+  const currentLap = player ? Math.min(player.lap + 1, 3) : 1;
+  ctx.fillText(`LAP ${currentLap} / 3`, canvas.width - 20, 38);
+
+  // Timer
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+  ctx.beginPath();
+  ctx.roundRect(canvas.width - 160, 60, 150, 35, 8);
+  ctx.fill();
+
+  ctx.fillStyle = '#f1c40f';
+  ctx.font = 'bold 16px Arial';
+  const time = formatTime(raceTimer);
+  ctx.fillText(time, canvas.width - 20, 84);
+
+  // Position indicator
+  if (player && cpuPlayer) {
+    const playerProgress = player.totalCheckpoints;
+    const cpuProgress = cpuPlayer.totalCheckpoints;
+    const position = playerProgress >= cpuProgress ? 1 : 2;
+
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+    ctx.beginPath();
+    ctx.roundRect(10, 10, 80, 50, 8);
+    ctx.fill();
+
+    ctx.fillStyle = position === 1 ? '#f1c40f' : '#ccc';
+    ctx.font = 'bold 30px Arial';
+    ctx.textAlign = 'center';
+    ctx.fillText(`${position}位`, 50, 47);
+  }
+
+  // Mini-map
+  drawMiniMap();
+}
+
+function drawMiniMap() {
+  const mmX = 10;
+  const mmY = canvas.height - 180;
+  const mmW = 120;
+  const mmH = 90;
+
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
+  ctx.beginPath();
+  ctx.roundRect(mmX, mmY, mmW, mmH, 5);
+  ctx.fill();
+
+  // Find track bounds
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const p of trackCenter) {
+    minX = Math.min(minX, p.x);
+    maxX = Math.max(maxX, p.x);
+    minY = Math.min(minY, p.y);
+    maxY = Math.max(maxY, p.y);
+  }
+
+  const scaleX = (mmW - 20) / (maxX - minX);
+  const scaleY = (mmH - 20) / (maxY - minY);
+  const scale = Math.min(scaleX, scaleY);
+
+  const offsetX = mmX + (mmW - (maxX - minX) * scale) / 2;
+  const offsetY = mmY + (mmH - (maxY - minY) * scale) / 2;
+
+  // Draw track on minimap
+  ctx.strokeStyle = '#888';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  for (let i = 0; i <= trackCenter.length; i++) {
+    const p = trackCenter[i % trackCenter.length];
+    const x = offsetX + (p.x - minX) * scale;
+    const y = offsetY + (p.y - minY) * scale;
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+  ctx.stroke();
+
+  // Player dot
+  if (player) {
+    ctx.fillStyle = characters[player.charIndex].color;
+    ctx.beginPath();
+    ctx.arc(
+      offsetX + (player.x - minX) * scale,
+      offsetY + (player.y - minY) * scale,
+      4, 0, Math.PI * 2
+    );
+    ctx.fill();
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+
+  // CPU dot
+  if (cpuPlayer) {
+    ctx.fillStyle = characters[cpuPlayer.charIndex].color;
+    ctx.beginPath();
+    ctx.arc(
+      offsetX + (cpuPlayer.x - minX) * scale,
+      offsetY + (cpuPlayer.y - minY) * scale,
+      4, 0, Math.PI * 2
+    );
+    ctx.fill();
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+}
+
+function formatTime(frames) {
+  const totalSeconds = frames / 60;
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = Math.floor(totalSeconds % 60);
+  const ms = Math.floor((totalSeconds % 1) * 100);
+  return `${minutes}:${String(seconds).padStart(2, '0')}.${String(ms).padStart(2, '0')}`;
+}
+
+// --- Title Screen ---
+function drawTitle() {
+  // Background
+  ctx.fillStyle = '#1a1a2e';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // Stars
+  for (let i = 0; i < 100; i++) {
+    const x = (Math.sin(i * 127.1) * 0.5 + 0.5) * canvas.width;
+    const y = (Math.cos(i * 311.7) * 0.5 + 0.5) * canvas.height;
+    const brightness = 0.3 + Math.sin(Date.now() / 1000 + i) * 0.3;
+    ctx.fillStyle = `rgba(255, 255, 255, ${brightness})`;
+    ctx.beginPath();
+    ctx.arc(x, y, 1.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Title
+  const bounce = Math.sin(Date.now() / 500) * 5;
+
+  ctx.save();
+  ctx.shadowColor = '#e74c3c';
+  ctx.shadowBlur = 20;
+  ctx.fillStyle = '#e74c3c';
+  ctx.font = 'bold 52px Arial';
+  ctx.textAlign = 'center';
+  ctx.fillText('SUPER RACING KART', canvas.width / 2, 200 + bounce);
+  ctx.restore();
+
+  ctx.fillStyle = '#f1c40f';
+  ctx.font = 'bold 24px Arial';
+  ctx.fillText('スーパーレーシングカート', canvas.width / 2, 250);
+
+  // Start button
+  const btnW = 250, btnH = 55;
+  const btnX = canvas.width / 2 - btnW / 2;
+  const btnY = 340;
+
+  const hover = pointInRect(mouseX, mouseY, btnX, btnY, btnW, btnH);
+  ctx.fillStyle = hover ? '#e74c3c' : '#c0392b';
+  ctx.beginPath();
+  ctx.roundRect(btnX, btnY, btnW, btnH, 10);
+  ctx.fill();
+
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 24px Arial';
+  ctx.fillText('START RACE', canvas.width / 2, btnY + 36);
+
+  // Instructions
+  ctx.fillStyle = '#888';
+  ctx.font = '14px Arial';
+  ctx.fillText('← → : ハンドル　↑ : アクセル　↓ : ブレーキ', canvas.width / 2, 480);
+  ctx.fillText('W A S D キーでも操作できます', canvas.width / 2, 505);
+
+  if (mouseClicked && hover) {
+    gameState = STATE.SELECT;
+    mouseClicked = false;
+  }
+}
+
+// --- Character Select Screen ---
+function drawSelectScreen() {
+  ctx.fillStyle = '#16213e';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 30px Arial';
+  ctx.textAlign = 'center';
+  ctx.fillText('キャラクター選択', canvas.width / 2, 60);
+
+  for (let i = 0; i < 2; i++) {
+    const c = characters[i];
+    const cardW = 340;
+    const cardH = 400;
+    const cardX = 55 + i * (cardW + 60);
+    const cardY = 100;
+
+    const hover = pointInRect(mouseX, mouseY, cardX, cardY, cardW, cardH);
+    const selected = selectedCharacter === i;
+
+    // Card background
+    ctx.fillStyle = selected ? 'rgba(255,255,255,0.15)' : (hover ? 'rgba(255,255,255,0.1)' : 'rgba(255,255,255,0.05)');
+    ctx.strokeStyle = selected ? c.color : (hover ? '#666' : '#444');
+    ctx.lineWidth = selected ? 3 : 1;
+    ctx.beginPath();
+    ctx.roundRect(cardX, cardY, cardW, cardH, 12);
+    ctx.fill();
+    ctx.stroke();
+
+    // Character icon (large)
+    ctx.fillStyle = c.bodyColor;
+    ctx.beginPath();
+    ctx.arc(cardX + cardW / 2, cardY + 80, 45, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = c.accentColor;
+    ctx.lineWidth = 4;
+    ctx.stroke();
+
+    // Character name
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 24px Arial';
+    ctx.fillText(c.name, cardX + cardW / 2, cardY + 155);
+
+    // Machine name
+    ctx.fillStyle = c.accentColor;
+    ctx.font = '16px Arial';
+    ctx.fillText(c.machine, cardX + cardW / 2, cardY + 180);
+
+    // Stats
+    const stats = [
+      { label: 'ハンドル', value: c.handling },
+      { label: '加速力', value: c.acceleration },
+      { label: '最高速度', value: c.topSpeed },
+      { label: 'ブレーキ', value: c.braking },
+    ];
+
+    const statY = cardY + 210;
+    ctx.textAlign = 'left';
+    for (let s = 0; s < stats.length; s++) {
+      const sy = statY + s * 38;
+      ctx.fillStyle = '#aaa';
+      ctx.font = '14px Arial';
+      ctx.fillText(stats[s].label, cardX + 25, sy);
+
+      // Stat bar background
+      ctx.fillStyle = '#333';
+      ctx.fillRect(cardX + 25, sy + 5, 290, 14);
+
+      // Stat bar fill
+      const gradient = ctx.createLinearGradient(cardX + 25, 0, cardX + 25 + 290, 0);
+      gradient.addColorStop(0, c.color);
+      gradient.addColorStop(1, c.accentColor);
+      ctx.fillStyle = gradient;
+      ctx.fillRect(cardX + 25, sy + 5, 290 * (stats[s].value / 100), 14);
+
+      // Value text
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 12px Arial';
+      ctx.textAlign = 'right';
+      ctx.fillText(stats[s].value, cardX + cardW - 15, sy);
+      ctx.textAlign = 'left';
+    }
+
+    if (mouseClicked && hover) {
+      selectedCharacter = i;
+    }
+  }
+
+  // Confirm button
+  if (selectedCharacter >= 0) {
+    const btnW = 200, btnH = 50;
+    const btnX = canvas.width / 2 - btnW / 2;
+    const btnY = 530;
+    const hover = pointInRect(mouseX, mouseY, btnX, btnY, btnW, btnH);
+
+    ctx.fillStyle = hover ? '#27ae60' : '#2ecc71';
+    ctx.beginPath();
+    ctx.roundRect(btnX, btnY, btnW, btnH, 10);
+    ctx.fill();
+
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 22px Arial';
+    ctx.textAlign = 'center';
+    ctx.fillText('レース開始！', canvas.width / 2, btnY + 34);
+
+    if (mouseClicked && hover) {
+      startRace();
+      mouseClicked = false;
+    }
+  }
+
+  ctx.textAlign = 'left';
+  mouseClicked = false;
+}
+
+// --- Start Race ---
+function startRace() {
+  buildTrack();
+  const cpuChar = selectedCharacter === 0 ? 1 : 0;
+  player = createPlayer(selectedCharacter, false);
+  cpuPlayer = createPlayer(cpuChar, true);
+  gameState = STATE.RACING;
+  raceTimer = 0;
+  countdown = 3;
+  countdownTimer = 0;
+  raceStarted = false;
+  raceFinished = false;
+}
+
+// --- Draw Countdown ---
+function drawCountdown() {
+  if (countdown > 0) {
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+    ctx.fillRect(canvas.width / 2 - 60, canvas.height / 2 - 60, 120, 120);
+
+    ctx.fillStyle = '#f1c40f';
+    ctx.font = 'bold 80px Arial';
+    ctx.textAlign = 'center';
+    ctx.fillText(Math.ceil(countdown), canvas.width / 2, canvas.height / 2 + 28);
+  } else if (countdown > -1) {
+    ctx.fillStyle = '#2ecc71';
+    ctx.font = 'bold 50px Arial';
+    ctx.textAlign = 'center';
+    ctx.fillText('GO!', canvas.width / 2, canvas.height / 2 + 18);
+  }
+}
+
+// --- Race Loop ---
+function updateRace() {
+  // Countdown
+  if (!raceStarted) {
+    countdownTimer++;
+    if (countdownTimer % 60 === 0) countdown--;
+    if (countdown <= 0) {
+      raceStarted = true;
+    }
+  }
+
+  if (raceStarted && !raceFinished) {
+    raceTimer++;
+  }
+
+  updatePlayer(player, 1);
+  updatePlayer(cpuPlayer, 1);
+
+  // Check race end
+  if (player.finished || cpuPlayer.finished) {
+    if (!raceFinished) {
+      raceFinished = true;
+      if (!player.finished) player.finishTime = raceTimer + 999;
+      if (!cpuPlayer.finished) cpuPlayer.finishTime = raceTimer + 999;
+      setTimeout(() => { gameState = STATE.RESULT; }, 2000);
+    }
+  }
+}
+
+function drawRace() {
+  // Camera follows player
+  const camX = player.x - canvas.width / 2;
+  const camY = player.y - canvas.height / 2;
+
+  drawTrack(camX, camY);
+
+  // Draw particles behind karts
+  drawParticles(cpuPlayer, camX, camY);
+  drawParticles(player, camX, camY);
+
+  // Draw karts (player on top)
+  drawKart(cpuPlayer, camX, camY);
+  drawKart(player, camX, camY);
+
+  drawHUD();
+
+  if (!raceStarted) {
+    drawCountdown();
+  }
+
+  // Show finish message
+  if (raceFinished) {
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
+    ctx.beginPath();
+    ctx.roundRect(canvas.width / 2 - 150, canvas.height / 2 - 40, 300, 80, 10);
+    ctx.fill();
+
+    ctx.fillStyle = '#f1c40f';
+    ctx.font = 'bold 36px Arial';
+    ctx.textAlign = 'center';
+    if (player.finished && (!cpuPlayer.finished || player.finishTime <= cpuPlayer.finishTime)) {
+      ctx.fillText('FINISH!', canvas.width / 2, canvas.height / 2 + 12);
+    } else {
+      ctx.fillText('FINISH!', canvas.width / 2, canvas.height / 2 + 12);
+    }
+  }
+}
+
+// --- Result Screen ---
+function drawResult() {
+  ctx.fillStyle = '#16213e';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  const playerWon = player.finishTime <= cpuPlayer.finishTime;
+
+  // Title
+  ctx.fillStyle = playerWon ? '#f1c40f' : '#e74c3c';
+  ctx.font = 'bold 48px Arial';
+  ctx.textAlign = 'center';
+  ctx.fillText(playerWon ? 'YOU WIN!' : 'YOU LOSE...', canvas.width / 2, 80);
+
+  // Results
+  const results = [
+    { p: player, label: `${characters[player.charIndex].name} (YOU)` },
+    { p: cpuPlayer, label: `${characters[cpuPlayer.charIndex].name} (CPU)` },
+  ].sort((a, b) => a.p.finishTime - b.p.finishTime);
+
+  for (let i = 0; i < results.length; i++) {
+    const r = results[i];
+    const y = 140 + i * 150;
+    const c = characters[r.p.charIndex];
+
+    // Position
+    ctx.fillStyle = i === 0 ? '#f1c40f' : '#aaa';
+    ctx.font = 'bold 36px Arial';
+    ctx.textAlign = 'left';
+    ctx.fillText(`${i + 1}位`, 80, y + 35);
+
+    // Character icon
+    ctx.fillStyle = c.bodyColor;
+    ctx.beginPath();
+    ctx.arc(200, y + 25, 25, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Name
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 20px Arial';
+    ctx.fillText(r.label, 240, y + 20);
+
+    // Machine
+    ctx.fillStyle = c.accentColor;
+    ctx.font = '14px Arial';
+    ctx.fillText(c.machine, 240, y + 42);
+
+    // Total time
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 24px Arial';
+    ctx.textAlign = 'right';
+    ctx.fillText(formatTime(r.p.finishTime), canvas.width - 80, y + 25);
+
+    // Lap times
+    ctx.font = '12px Arial';
+    ctx.fillStyle = '#aaa';
+    for (let l = 0; l < r.p.lapTimes.length; l++) {
+      ctx.fillText(`Lap ${l + 1}: ${formatTime(r.p.lapTimes[l])}`, canvas.width - 80, y + 50 + l * 18);
+    }
+  }
+
+  // Retry button
+  const btnW = 200, btnH = 50;
+  const btnX = canvas.width / 2 - btnW / 2;
+  const btnY = 500;
+  const hover = pointInRect(mouseX, mouseY, btnX, btnY, btnW, btnH);
+
+  ctx.fillStyle = hover ? '#e74c3c' : '#c0392b';
+  ctx.beginPath();
+  ctx.roundRect(btnX, btnY, btnW, btnH, 10);
+  ctx.fill();
+
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 22px Arial';
+  ctx.textAlign = 'center';
+  ctx.fillText('もう一度', canvas.width / 2, btnY + 34);
+
+  // Title button
+  const btn2Y = 570;
+  const hover2 = pointInRect(mouseX, mouseY, btnX, btn2Y, btnW, btnH);
+  ctx.fillStyle = hover2 ? '#555' : '#444';
+  ctx.beginPath();
+  ctx.roundRect(btnX, btn2Y, btnW, btnH, 10);
+  ctx.fill();
+
+  ctx.fillStyle = '#fff';
+  ctx.fillText('タイトルへ', canvas.width / 2, btn2Y + 34);
+
+  if (mouseClicked) {
+    if (hover) {
+      startRace();
+    } else if (hover2) {
+      gameState = STATE.TITLE;
+      selectedCharacter = -1;
+    }
+    mouseClicked = false;
+  }
+}
+
+// --- Main Loop ---
+function gameLoop() {
+  mouseClicked = false; // Reset at start, set by event listener
+
+  switch (gameState) {
+    case STATE.TITLE:
+      drawTitle();
+      break;
+    case STATE.SELECT:
+      drawSelectScreen();
+      break;
+    case STATE.RACING:
+      updateRace();
+      drawRace();
+      break;
+    case STATE.RESULT:
+      drawResult();
+      break;
+  }
+
+  requestAnimationFrame(gameLoop);
+}
+
+// Handle click separately to avoid race condition with gameLoop
+let pendingClick = false;
+canvas.addEventListener('click', () => { pendingClick = true; });
+
+// Override gameLoop to handle clicks properly
+function gameLoopWrapper() {
+  if (pendingClick) {
+    mouseClicked = true;
+    pendingClick = false;
+  }
+
+  switch (gameState) {
+    case STATE.TITLE:
+      drawTitle();
+      break;
+    case STATE.SELECT:
+      drawSelectScreen();
+      break;
+    case STATE.RACING:
+      updateRace();
+      drawRace();
+      break;
+    case STATE.RESULT:
+      drawResult();
+      break;
+  }
+
+  mouseClicked = false;
+  requestAnimationFrame(gameLoopWrapper);
+}
+
+// Start!
+buildTrack();
+gameLoopWrapper();
+
+</script>
+</body>
+</html>
